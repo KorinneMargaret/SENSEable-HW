@@ -28,6 +28,9 @@
  *   - Edge broker CA certificate can be replaced from the setup portal (stored
  *     in NVS "edge_ca"); the built-in bundle is used when none is stored.
  *     Cloud broker certificate unchanged. Reported as "edge_ca" in config.
+ *   - Duplicate-command history kept in flash (NVS "cmd_hist") and raised from
+ *     8 to 16 command IDs, so a redelivered command is not re-executed after
+ *     a reboot either. Saved after the ACK, once per burst of commands.
  *
  * REQUIRED sdkconfig: CONFIG_FREERTOS_HZ=1000
  *   (menuconfig -> Component config -> FreeRTOS -> Kernel -> configTICK_RATE_HZ)
@@ -189,7 +192,9 @@ static const uint8_t ADS_MUX_MSB[4] = { 0xC1, 0xD1, 0xE1, 0xF1 };
 #define MAX_CMD_PAYLOAD_LEN       1024
 #define MAX_CID_LEN               64
 #define CMD_QUEUE_DEPTH           16     // the web app can send a burst of 16 port commands at once
-#define CMD_DEDUP_HISTORY         8
+#define CMD_DEDUP_HISTORY         16     // command IDs remembered (kept in flash across reboots)
+#define CMD_HIST_NVS_KEY          "cmd_hist"
+#define CMD_HIST_FORMAT_VER       1
 #define CMD_MAX_AGE_SEC           300    // reject commands issued more than 5 min ago
 
 // ==========================================
@@ -1864,11 +1869,20 @@ void ads_reader_task(void *pvParameter) {
 // ==========================================
 // With disable_clean_session = true and QoS 1, the broker redelivers unacked
 // commands from the persistent session on reconnect. Idempotent actions survive
-// that; an 'actuate' would re-fire the pump each time. History is in RAM only,
-// so a redelivery that arrives after a reboot will still execute.
-// Touched only by command_worker_task, so no mutex is needed.
+// that; an 'actuate' would re-fire the pump each time.
+// The history is also kept in flash (NVS key "cmd_hist"), so a command that is
+// redelivered after a reboot is not executed again either. It is loaded once at
+// boot, before the command worker starts, and written back by the worker after
+// the command has been handled and ACKed (so ACK timing is unaffected), once per
+// burst: only when no more commands are waiting in the queue.
+// Touched only by app_main (load, before the worker exists) and
+// command_worker_task, so no mutex is needed.
 static char    recent_cids[CMD_DEDUP_HISTORY][MAX_CID_LEN] = {{0}};
 static uint8_t recent_cid_idx = 0;
+static bool    cmd_hist_dirty = false;      // RAM history differs from flash
+static bool    cmd_hist_save_warned = false;
+// Flash image of the history; static so the 1 KB stays off the worker's stack.
+static uint8_t cmd_hist_buf[1 + CMD_DEDUP_HISTORY * MAX_CID_LEN];
 
 static bool cmd_already_seen(const char *cid) {
     for (int i = 0; i < CMD_DEDUP_HISTORY; i++) {
@@ -1880,6 +1894,72 @@ static bool cmd_already_seen(const char *cid) {
 static void cmd_remember(const char *cid) {
     snprintf(recent_cids[recent_cid_idx], MAX_CID_LEN, "%s", cid);
     recent_cid_idx = (uint8_t)((recent_cid_idx + 1) % CMD_DEDUP_HISTORY);
+    cmd_hist_dirty = true;
+}
+
+// Flash format: one version byte, then the remembered IDs oldest -> newest, each
+// followed by a NUL. Only the IDs actually stored are written (typically a few
+// hundred bytes), which keeps flash wear low.
+static void cmd_history_save(void) {
+    uint8_t *buf = cmd_hist_buf;
+    size_t n = 0;
+    buf[n++] = CMD_HIST_FORMAT_VER;
+    for (int k = 0; k < CMD_DEDUP_HISTORY; k++) {
+        const char *cid = recent_cids[(recent_cid_idx + k) % CMD_DEDUP_HISTORY];   // oldest first
+        if (cid[0] == '\0') continue;
+        size_t len = strnlen(cid, MAX_CID_LEN - 1);
+        memcpy(buf + n, cid, len);
+        n += len;
+        buf[n++] = '\0';
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("senseable", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, CMD_HIST_NVS_KEY, buf, n);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err == ESP_OK) {
+        cmd_hist_dirty = false;
+        cmd_hist_save_warned = false;
+    } else if (!cmd_hist_save_warned) {
+        // Duplicate protection still works from RAM; only the copy in flash is stale.
+        ESP_LOGW(TAG, "Command history could not be saved to flash (%s); "
+                      "duplicates are still caught until the next reboot.", esp_err_to_name(err));
+        cmd_hist_save_warned = true;
+    }
+}
+
+// Called once in app_main, before command_worker_task starts. A missing or
+// unreadable entry just means an empty history (as before this change).
+static void cmd_history_load(void) {
+    nvs_handle_t h;
+    if (nvs_open("senseable", NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t *buf = cmd_hist_buf;
+    size_t len = sizeof(cmd_hist_buf);
+    esp_err_t err = nvs_get_blob(h, CMD_HIST_NVS_KEY, buf, &len);
+    nvs_close(h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;            // first boot with this firmware
+    if (err != ESP_OK || len < 1 || buf[0] != CMD_HIST_FORMAT_VER) {
+        ESP_LOGW(TAG, "Command history in flash unreadable; starting with an empty history.");
+        return;
+    }
+    int count = 0;
+    size_t p = 1;
+    while (p < len && count < CMD_DEDUP_HISTORY) {
+        const uint8_t *nul = memchr(buf + p, '\0', len - p);
+        if (nul == NULL) break;                          // truncated last entry: ignore it
+        size_t l = (size_t)(nul - (buf + p));
+        if (l > 0 && l < MAX_CID_LEN) {
+            memcpy(recent_cids[count], buf + p, l);
+            recent_cids[count][l] = '\0';
+            count++;
+        }
+        p += l + 1;
+    }
+    recent_cid_idx = (uint8_t)(count % CMD_DEDUP_HISTORY);   // next slot = after the newest
+    ESP_LOGI(TAG, "Command history: %d ID%s restored from flash (duplicate protection across reboots).",
+             count, count == 1 ? "" : "s");
 }
 
 // ==========================================
@@ -2202,6 +2282,9 @@ void command_worker_task(void *pvParameter) {
     while (1) {
         if (xQueueReceive(command_queue, &msg, portMAX_DELAY) == pdTRUE) {
             process_incoming_command(msg.payload, msg.len, msg.rx_ms);
+            // After the command and its ACKs. In a burst (the dashboard can send up
+            // to 16 commands at once) write once, when the queue has drained.
+            if (cmd_hist_dirty && uxQueueMessagesWaiting(command_queue) == 0) cmd_history_save();
         }
     }
 }
@@ -3276,6 +3359,7 @@ void app_main(void) {
         nvs_close(h);
     }
     ESP_LOGI(TAG, "Edge broker CA: %s", edge_ca_pem ? "uploaded in setup portal" : "built-in");
+    cmd_history_load();   // before command_worker_task starts
 
     // Unprovisioned-node kill switch
     if (strlen(tenant_id) == 0) {
