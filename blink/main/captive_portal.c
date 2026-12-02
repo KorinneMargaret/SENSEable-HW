@@ -22,6 +22,7 @@ static httpd_handle_t portal_server = NULL;
 
 extern char node_id[32]; // Access the globally generated Node ID
 extern const char ntp_server_default[]; // NTP_SERVER_LOCAL from credentials.h (main file)
+extern const char setup_ap_password[];  // SETUP_AP_PASSWORD from credentials.h (main file); "" = open
 
 // Stops phone keyboards from changing what is typed (auto-capitalising the first
 // letter, "correcting" words). SSIDs, passwords and tenant IDs are case-sensitive,
@@ -695,8 +696,23 @@ void wifi_init_softap(void) {
         },
     };
     strcpy((char *)wifi_config.ap.ssid, ap_ssid);
+
+    // WPA2 when a password is set in credentials.h (length checked at build time
+    // in the main file); otherwise open, as before. The password is never logged.
+    size_t pw_len = strlen(setup_ap_password);
+    bool secured = (pw_len >= 8 && pw_len < sizeof(wifi_config.ap.password));
+    if (secured) {
+        memcpy(wifi_config.ap.password, setup_ap_password, pw_len + 1);
+        wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    }
+
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI("PROVISION", "SoftAP active: SSID [%s] at 192.168.4.1", ap_ssid);
+    ESP_LOGI("PROVISION", "SoftAP active: SSID [%s] at 192.168.4.1 (%s)", ap_ssid,
+             secured ? "WPA2, password from credentials.h" : "OPEN, no password");
+    if (!secured) {
+        ESP_LOGW("PROVISION", "Setup Wi-Fi is OPEN: add SETUP_AP_PASSWORD (8-63 characters) "
+                              "to credentials.h and rebuild to require a password.");
+    }
 }

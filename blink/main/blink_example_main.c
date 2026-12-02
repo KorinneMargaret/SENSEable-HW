@@ -31,6 +31,9 @@
  *   - Duplicate-command history kept in flash (NVS "cmd_hist") and raised from
  *     8 to 16 command IDs, so a redelivered command is not re-executed after
  *     a reboot either. Saved after the ACK, once per burst of commands.
+ *   - Setup Wi-Fi (captive portal) protected with WPA2. The password comes from
+ *     SETUP_AP_PASSWORD in credentials.h (8-63 characters); without it the
+ *     setup network stays open and a warning is logged at boot.
  *
  * REQUIRED sdkconfig: CONFIG_FREERTOS_HZ=1000
  *   (menuconfig -> Component config -> FreeRTOS -> Kernel -> configTICK_RATE_HZ)
@@ -406,6 +409,17 @@ char sec_broker_uri[128] = SEC_BROKER_URI;
 #define NTP_SERVER_LOCAL ""            // older credentials.h: pool.ntp.org only
 #endif
 const char ntp_server_default[] = NTP_SERVER_LOCAL;   // shown by the captive portal
+
+// Password of the setup Wi-Fi (captive portal). Kept in credentials.h because the
+// repository is public. WPA2 needs 8-63 characters, checked here at build time.
+// Without the define (older credentials.h) the setup network stays open.
+#ifdef SETUP_AP_PASSWORD
+_Static_assert(sizeof(SETUP_AP_PASSWORD) - 1 >= 8 && sizeof(SETUP_AP_PASSWORD) - 1 <= 63,
+               "SETUP_AP_PASSWORD in credentials.h must be 8-63 characters (WPA2 rule)");
+const char setup_ap_password[] = SETUP_AP_PASSWORD;
+#else
+const char setup_ap_password[] = "";
+#endif
 char ntp_server[64] = NTP_SERVER_LOCAL;
 #define SNTP_SYNC_INTERVAL_MS 60000    // ESP32 crystal drifts ~40-70 ms/h; re-sync every minute
 char tenant_id[32] = DEFAULT_TENANT_ID;
