@@ -24,6 +24,11 @@
  *   - Fault LED blinks slowly (1 Hz) while the I2C bus is held low
  *   - Out-of-date comments corrected (DS3231 write-back, PWM limit)
  *
+ * Revision 2026-12-02:
+ *   - Edge broker CA certificate can be replaced from the setup portal (stored
+ *     in NVS "edge_ca"); the built-in bundle is used when none is stored.
+ *     Cloud broker certificate unchanged. Reported as "edge_ca" in config.
+ *
  * REQUIRED sdkconfig: CONFIG_FREERTOS_HZ=1000
  *   (menuconfig -> Component config -> FreeRTOS -> Kernel -> configTICK_RATE_HZ)
  */
@@ -632,6 +637,11 @@ static esp_err_t i2c_master_init(void);
 static void recover_i2c_bus(void);
 static void send_command_ack(const char *cid, const char *action, const char *status, const char *details);
 static void publish_node_config(void);
+
+// Edge broker CA from the setup portal (NUL-terminated PEM on the heap), or NULL
+// to use the built-in bundle. Loaded once at boot and never freed: esp-mqtt keeps
+// the pointer, not a copy, for as long as the client exists.
+static char *edge_ca_pem = NULL;
 // Timing carried by actuation ACKs (all wall-clock ms, 0 = unknown). Lets the
 // backend measure command latency to the millisecond, like the ping reply:
 //   rx_ms   the command reached this node (stamped in the MQTT handler)
@@ -2230,6 +2240,7 @@ static void publish_node_config(void) {
     cJSON_AddStringToObject(root, "target_broker",
                             current_route_state == ROUTE_CLOUD ? pri_broker_uri : sec_broker_uri);
     cJSON_AddStringToObject(root, "edge_broker", saved_uri);
+    cJSON_AddStringToObject(root, "edge_ca", edge_ca_pem ? "portal" : "built-in");
     cJSON_AddStringToObject(root, "ntp_server", ntp_server[0] ? ntp_server : "pool.ntp.org");
     cJSON_AddNumberToObject(root, "tlm_interval_ms", tlm_interval_ms);
     if (current_hw_mode == HW_MODE_CELLULAR) cJSON_AddNumberToObject(root, "modem_resets", cell_modem_resets);
@@ -2404,7 +2415,8 @@ static void configure_mqtt_client(void) {
     } else {
         mqtt_cfg.broker.address.uri = sec_broker_uri;
         if (strncmp(sec_broker_uri, "mqtts://", strlen("mqtts://")) == 0) {
-            mqtt_cfg.broker.verification.certificate = mosqmq_root_ca;
+            // Certificate uploaded in the setup portal, else the built-in bundle.
+            mqtt_cfg.broker.verification.certificate = edge_ca_pem ? edge_ca_pem : mosqmq_root_ca;
             mqtt_cfg.credentials.username = LOCAL_MQTT_USERNAME;
             mqtt_cfg.credentials.authentication.password = LOCAL_MQTT_PASSWORD;
         }
@@ -3246,8 +3258,24 @@ void app_main(void) {
         len = sizeof(ntp_server);     nvs_get_str(h, "ntp_srv", ntp_server, &len);
         uint8_t mode = 0;
         if (nvs_get_u8(h, "hw_mode", &mode) == ESP_OK) current_hw_mode = (HardwareConfig_t)mode;
+
+        // Edge broker CA uploaded in the setup portal (checked there with mbedTLS).
+        // Re-checked loosely here so a damaged entry falls back to the built-in one.
+        size_t ca_len = 0;
+        if (nvs_get_blob(h, EDGE_CA_NVS_KEY, NULL, &ca_len) == ESP_OK &&
+            ca_len > 1 && ca_len <= EDGE_CA_MAX_LEN + 1) {
+            char *pem = malloc(ca_len);
+            if (pem && nvs_get_blob(h, EDGE_CA_NVS_KEY, pem, &ca_len) == ESP_OK &&
+                pem[ca_len - 1] == '\0' &&
+                strncmp(pem, "-----BEGIN CERTIFICATE-----", 27) == 0) {
+                edge_ca_pem = pem;
+            } else {
+                free(pem);
+            }
+        }
         nvs_close(h);
     }
+    ESP_LOGI(TAG, "Edge broker CA: %s", edge_ca_pem ? "uploaded in setup portal" : "built-in");
 
     // Unprovisioned-node kill switch
     if (strlen(tenant_id) == 0) {

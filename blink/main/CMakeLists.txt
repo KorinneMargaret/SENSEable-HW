@@ -14,4 +14,5 @@ idf_component_register(SRCS "blink_example_main.c" "captive_portal.c"
                                      lwip
                                      esp_modem
                                      littlefs
-                                    espcoredump)
+                                     espcoredump
+                                     mbedtls)

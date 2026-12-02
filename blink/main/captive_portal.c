@@ -10,10 +10,14 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "lwip/sockets.h"
+#include "mbedtls/x509_crt.h"
 
 #include "captive_portal.h"
 
 #define DNS_PORT 53
+// Largest form body accepted. A pasted certificate is URL-encoded by the browser
+// (newlines, '+', '/', '=' become %XX), so a 4 KB PEM can arrive as ~12 KB.
+#define PORTAL_MAX_BODY 20480
 static httpd_handle_t portal_server = NULL;
 
 extern char node_id[32]; // Access the globally generated Node ID
@@ -32,8 +36,10 @@ static const char *HTML_CONFIG_PAGE =
 ".card { background: white; border-radius: 12px; padding: 24px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); max-width: 400px; margin: auto; }"
 "h2 { margin-top: 0; color: #1a365d; font-size: 20px; }"
 "label { font-weight: 600; font-size: 13px; color: #4a5568; display: block; margin-top: 14px; margin-bottom: 4px; }"
-"input { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 6px; font-size: 15px; }"
-"button { width: 100%; margin-top: 22px; background: #2b6cb0; color: white; border: none; padding: 12px; border-radius: 6px; font-size: 16px; font-weight: bold; cursor: pointer; }"
+"input { width: 100%%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 6px; font-size: 15px; }"
+"button { width: 100%%; margin-top: 22px; background: #2b6cb0; color: white; border: none; padding: 12px; border-radius: 6px; font-size: 16px; font-weight: bold; cursor: pointer; }"
+"textarea { width: 100%%; box-sizing: border-box; padding: 8px; border: 1px solid #cbd5e0; border-radius: 6px; font-family: monospace; font-size: 11px; }"
+".hint { font-size: 12px; color: #4a5568; margin-bottom: 4px; word-break: break-all; }"
 
 "/* CSS-ONLY SEGMENTED TOGGLE */"
 ".toggle-wrap { display: flex; background: #edf2f7; border-radius: 8px; padding: 4px; margin-top: 8px; }"
@@ -77,6 +83,11 @@ static const char *HTML_CONFIG_PAGE =
 
 "<label>Edge Broker URI (Mosquitto)</label>"
 "<input type=\"text\" name=\"sec_uri\"" NO_AUTO_FIX " placeholder=\"mqtts://...\" value=\"%s\" required>"
+"<label>Edge Broker CA Certificate <span style=\"font-weight:normal;color:#718096;\">(paste the .pem / .crt file; blank = keep current)</span></label>"
+"<div class=\"hint\">In use: %s</div>"
+"<textarea name=\"edge_ca_pem\" rows=\"6\"" NO_AUTO_FIX " placeholder=\"-----BEGIN CERTIFICATE-----&#10;MIID...&#10;-----END CERTIFICATE-----\"></textarea>"
+"<label style=\"font-weight:normal;display:flex;align-items:center;gap:6px;\">"
+"<input type=\"checkbox\" name=\"edge_ca_builtin\" value=\"1\" style=\"width:auto;\">Use the built-in certificate instead</label>"
 "<label>Time Server <span style=\"font-weight:normal;color:#718096;\">(laptop IP; blank = %s)</span></label>"
 "<input type=\"text\" name=\"ntp_srv\"" NO_AUTO_FIX " maxlength=\"63\" pattern=\"^[A-Za-z0-9.\\-]*$\" title=\"IP address or host name\" placeholder=\"%s\" value=\"%s\">"
 "<label>Telemetry Interval (seconds) <span style=\"font-weight:normal;color:#718096;\">(5-3600; each reading = average over this time)</span></label>"
@@ -103,6 +114,7 @@ static const char *HTML_SAVED_PAGE =
 "<b>%s:</b> &quot;%s&quot;<br>"
 "<b>Wi-Fi password:</b> %s<br>"
 "<b>Edge broker:</b> %s<br>"
+"<b>Edge broker CA:</b> <span style=\"color:%s\">%s</span><br>"
 "<b>Time server:</b> %s<br>"
 "<b>Telemetry interval:</b> %lu s"
 "</div>"
@@ -229,6 +241,119 @@ static void url_decode(char *dst, const char *src, size_t dst_size) {
     dst[d_idx] = '\0';
 }
 
+// ==========================================
+// EDGE BROKER CA CERTIFICATE
+// ==========================================
+// The edge (on-site) broker uses a private CA that changes from site to site, so
+// it can be replaced here without reflashing. Stored in NVS as a NUL-terminated
+// PEM blob (EDGE_CA_NVS_KEY); when absent the firmware uses the built-in bundle
+// from credentials.h. The cloud broker's certificate is not affected.
+
+// Returns the stored PEM (heap, caller frees) or NULL if none is stored.
+static char *edge_ca_read_nvs(void) {
+    nvs_handle_t h;
+    if (nvs_open("senseable", NVS_READONLY, &h) != ESP_OK) return NULL;
+    char *pem = NULL;
+    size_t len = 0;
+    if (nvs_get_blob(h, EDGE_CA_NVS_KEY, NULL, &len) == ESP_OK && len > 1 && len <= EDGE_CA_MAX_LEN + 1) {
+        pem = malloc(len);
+        if (pem && (nvs_get_blob(h, EDGE_CA_NVS_KEY, pem, &len) != ESP_OK || pem[len - 1] != '\0')) {
+            free(pem);
+            pem = NULL;
+        }
+    }
+    nvs_close(h);
+    return pem;
+}
+
+// Rebuilds a clean PEM from whatever was pasted: the .pem/.crt file itself, the
+// same text with Windows line endings or stray spaces, or the C string copied
+// out of credentials.h (quotes, literal \n, // comments). Everything outside the
+// BEGIN/END CERTIFICATE markers is dropped; inside them only base64 characters
+// are kept and re-wrapped at 64 per line. Base64 never contains a backslash, so
+// a literal "\n" can be removed before the letter 'n' is mistaken for data.
+// Returns the number of certificates written, or 0 (nothing usable, or too long).
+static int pem_canonicalize(const char *in, char *out, size_t out_size) {
+    static const char BEGIN[] = "-----BEGIN CERTIFICATE-----";
+    static const char END[]   = "-----END CERTIFICATE-----";
+    const size_t blen = sizeof(BEGIN) - 1, elen = sizeof(END) - 1;
+    size_t o = 0;
+    int certs = 0;
+    const char *p = in;
+    if (out_size == 0) return 0;
+    out[0] = '\0';
+    while ((p = strstr(p, BEGIN)) != NULL) {
+        p += blen;
+        const char *e = strstr(p, END);
+        if (e == NULL) break;                         // unterminated block: ignore it
+        if (o + blen + 1 >= out_size) return 0;
+        memcpy(out + o, BEGIN, blen); o += blen; out[o++] = '\n';
+        int col = 0;
+        size_t b64 = 0;
+        for (const char *q = p; q < e; q++) {
+            char c = *q;
+            if (c == '\\' && q + 1 < e && (q[1] == 'n' || q[1] == 'r')) { q++; continue; }
+            if (!(isalnum((unsigned char)c) || c == '+' || c == '/' || c == '=')) continue;
+            if (o + 3 >= out_size) return 0;          // room for char, newline, NUL
+            out[o++] = c;
+            b64++;
+            if (++col == 64) { out[o++] = '\n'; col = 0; }
+        }
+        if (b64 == 0) return 0;
+        if (col != 0) out[o++] = '\n';
+        if (o + elen + 1 >= out_size) return 0;
+        memcpy(out + o, END, elen); o += elen; out[o++] = '\n';
+        out[o] = '\0';
+        certs++;
+        p = e + elen;
+    }
+    return certs;
+}
+
+// Parses the PEM with mbedTLS (the same parser the TLS connection will use). On
+// success writes e.g. "MyLocalRootCA, valid until 2036-11-03" into desc.
+// Returns false if any certificate in it fails to parse.
+static bool edge_ca_inspect(const char *pem, char *desc, size_t desc_size) {
+    mbedtls_x509_crt crt;
+    mbedtls_x509_crt_init(&crt);
+    bool ok = (mbedtls_x509_crt_parse(&crt, (const unsigned char *)pem, strlen(pem) + 1) == 0);
+    if (ok && desc && desc_size) {
+        char dn[160] = "";
+        mbedtls_x509_dn_gets(dn, sizeof(dn), &crt.subject);
+        char name[64];
+        const char *cn = strstr(dn, "CN=");
+        if (cn) {
+            cn += 3;
+            size_t n = strcspn(cn, ",");
+            if (n >= sizeof(name)) n = sizeof(name) - 1;
+            memcpy(name, cn, n);
+            name[n] = '\0';
+        } else {
+            snprintf(name, sizeof(name), "%.63s", dn[0] ? dn : "unnamed certificate");
+        }
+        int extra = 0;
+        for (const mbedtls_x509_crt *c = crt.next; c != NULL; c = c->next) if (c->raw.len) extra++;
+        snprintf(desc, desc_size, "%s, valid until %04d-%02d-%02d%s", name,
+                 crt.valid_to.year, crt.valid_to.mon, crt.valid_to.day,
+                 extra ? " (plus more certificates)" : "");
+    }
+    mbedtls_x509_crt_free(&crt);
+    return ok;
+}
+
+// What the node will use for the edge broker, in words, for both pages.
+static void edge_ca_describe(char *out, size_t out_size) {
+    char *pem = edge_ca_read_nvs();
+    if (pem == NULL) {
+        snprintf(out, out_size, "built-in certificate (from firmware)");
+        return;
+    }
+    char d[128];
+    if (edge_ca_inspect(pem, d, sizeof(d))) snprintf(out, out_size, "uploaded certificate: %s", d);
+    else snprintf(out, out_size, "uploaded certificate (could not be read; re-upload it)");
+    free(pem);
+}
+
 static esp_err_t get_root_handler(httpd_req_t *req) {
     nvs_handle_t h;
     uint8_t mode = 0;
@@ -260,7 +385,10 @@ static esp_err_t get_root_handler(httpd_req_t *req) {
 
     // Escape every saved value before it goes into the page (worst case each
     // character becomes 6, e.g. '"' -> "&quot;").
-    char *esc = malloc(64 * 6 * 4 + 128 * 6 + 32 * 6);   // ssid, apn, ntp x2 | uri | tenant
+    char ca_desc[160];
+    edge_ca_describe(ca_desc, sizeof(ca_desc));
+
+    char *esc = malloc(64 * 6 * 4 + 128 * 6 + 32 * 6 + 160 * 6);   // ssid, apn, ntp x2 | uri | tenant | CA
     if (!esc) {
         httpd_resp_send_500(req);
         return ESP_FAIL;
@@ -271,12 +399,14 @@ static esp_err_t get_root_handler(httpd_req_t *req) {
     char *e_blank  = e_uri   + 128 * 6;   // 384
     char *e_shown  = e_blank + 64 * 6;    // 384
     char *e_tenant = e_shown + 64 * 6;    // 192
+    char *e_ca     = e_tenant + 32 * 6;   // 960
     html_escape(e_ssid,   64 * 6,  saved_ssid);
     html_escape(e_apn,    64 * 6,  saved_apn);
     html_escape(e_uri,    128 * 6, saved_uri);
     html_escape(e_blank,  64 * 6,  ntp_blank);
     html_escape(e_shown,  64 * 6,  ntp_shown);
     html_escape(e_tenant, 32 * 6,  saved_tenant);
+    html_escape(e_ca,     160 * 6, ca_desc);
 
     // Heap buffer for the dynamic HTML (page ~3.3 KB + escaped field values)
     const size_t resp_size = 8192;
@@ -294,6 +424,7 @@ static esp_err_t get_root_handler(httpd_req_t *req) {
              e_ssid,
              e_apn,
              e_uri,
+             e_ca,
              e_blank, e_blank, e_shown,
              (unsigned long)(saved_tlm_ms / 1000),
              e_tenant);
@@ -313,19 +444,22 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req) {
 }
 
 static esp_err_t post_save_handler(httpd_req_t *req) {
-    char buf[768];
     size_t total = req->content_len;
-    if (total == 0 || total >= sizeof(buf)) {
+    if (total == 0 || total > PORTAL_MAX_BODY) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Form data empty or too long");
         return ESP_FAIL;
     }
+    // On the heap: with a pasted certificate the body can be ~12 KB, far more
+    // than the HTTP server task's stack.
+    char *buf = malloc(total + 1);
+    if (!buf) { httpd_resp_send_500(req); return ESP_FAIL; }
     // The form can arrive in more than one piece: keep reading until all of it
     // is in. (One read used to drop whatever came after the first piece.)
     size_t received = 0;
     while (received < total) {
         int ret = httpd_req_recv(req, buf + received, total - received);
         if (ret == HTTPD_SOCK_ERR_TIMEOUT) continue;   // slow phone: wait for the rest
-        if (ret <= 0) return ESP_FAIL;                 // connection closed or error
+        if (ret <= 0) { free(buf); return ESP_FAIL; }  // connection closed or error
         received += (size_t)ret;
     }
     buf[received] = '\0';
@@ -352,6 +486,38 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
         ntp_field_sent = true;
         url_decode(clean_ntp, raw_val, sizeof(clean_ntp));
     }
+
+    // --- Edge broker CA certificate ---
+    // Checked before anything is saved; a rejected certificate never replaces the
+    // one in use, and the other fields are still saved.
+    enum { CA_UNCHANGED, CA_UPDATED, CA_BUILTIN, CA_REJECTED } ca_result = CA_UNCHANGED;
+    const char *ca_reason = "";
+    char *ca_pem = NULL;                                 // canonical PEM to store
+    if (httpd_query_key_value(buf, "edge_ca_builtin", raw_val, sizeof(raw_val)) == ESP_OK && raw_val[0] == '1') {
+        ca_result = CA_BUILTIN;                          // the checkbox wins over a pasted certificate
+    } else {
+        char *ca_raw = malloc(total + 1);
+        if (ca_raw && httpd_query_key_value(buf, "edge_ca_pem", ca_raw, total + 1) == ESP_OK) {
+            url_decode(ca_raw, ca_raw, total + 1);       // in place: decoding only ever shortens it
+            bool any = false;
+            for (const char *q = ca_raw; *q; q++) if (!isspace((unsigned char)*q)) { any = true; break; }
+            if (any) {
+                ca_pem = malloc(EDGE_CA_MAX_LEN + 1);
+                if (ca_pem == NULL) {
+                    ca_result = CA_REJECTED; ca_reason = "out of memory";
+                } else if (pem_canonicalize(ca_raw, ca_pem, EDGE_CA_MAX_LEN + 1) == 0) {
+                    ca_result = CA_REJECTED;
+                    ca_reason = "no complete BEGIN/END CERTIFICATE block found, or longer than 4 KB";
+                } else if (!edge_ca_inspect(ca_pem, NULL, 0)) {
+                    ca_result = CA_REJECTED; ca_reason = "not a valid X.509 certificate";
+                } else {
+                    ca_result = CA_UPDATED;
+                }
+            }
+        }
+        free(ca_raw);
+    }
+    free(buf);
 
     // --- Time server: host name or IP only (letters, digits, '.', '-') ---
     {
@@ -396,11 +562,11 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
     // Values read back from flash after saving (on the heap: this handler
     // already holds ~1.5 KB of buffers on the HTTP server task's stack).
     typedef struct {
-        char tenant[32], ssid[64], apn[64], uri[128], ntp[64];
-        char e_tenant[32 * 6], e_ssid[64 * 6], e_apn[64 * 6], e_uri[128 * 6], e_ntp[64 * 6];
+        char tenant[32], ssid[64], apn[64], uri[128], ntp[64], ca[160], ca_line[320];
+        char e_tenant[32 * 6], e_ssid[64 * 6], e_apn[64 * 6], e_uri[128 * 6], e_ntp[64 * 6], e_ca[320 * 6];
     } saved_view_t;
     saved_view_t *v = calloc(1, sizeof(saved_view_t));
-    if (!v) { httpd_resp_send_500(req); return ESP_FAIL; }
+    if (!v) { free(ca_pem); httpd_resp_send_500(req); return ESP_FAIL; }
     snprintf(v->tenant, sizeof(v->tenant), "UNREGISTERED");
     uint8_t saved_mode = mode_val;
     uint32_t saved_tlm_ms = 60000;
@@ -423,6 +589,14 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
             nvs_set_u32(h, "tlm_ms_p", (uint32_t)tlm_s * 1000);
             nvs_erase_key(h, "tlm_ms");
         }
+        // Edge CA: stored with its terminating NUL, which the TLS parser needs for PEM.
+        if (ca_result == CA_UPDATED &&
+            nvs_set_blob(h, EDGE_CA_NVS_KEY, ca_pem, strlen(ca_pem) + 1) != ESP_OK) {
+            ca_result = CA_REJECTED;
+            ca_reason = "could not be written to flash";
+        } else if (ca_result == CA_BUILTIN) {
+            nvs_erase_key(h, EDGE_CA_NVS_KEY);
+        }
         
         nvs_commit(h); 
         
@@ -439,6 +613,19 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
         nvs_close(h);
         ESP_LOGI("PROVISION", "Credentials safely committed to NVS.");
     }
+    free(ca_pem);
+
+    // The CA line also comes from flash, so it shows what the node will really use.
+    edge_ca_describe(v->ca, sizeof(v->ca));
+    bool ca_bad = (ca_result == CA_REJECTED);
+    switch (ca_result) {
+        case CA_UPDATED:  snprintf(v->ca_line, sizeof(v->ca_line), "updated. Now using the %s", v->ca); break;
+        case CA_BUILTIN:  snprintf(v->ca_line, sizeof(v->ca_line), "switched to the %s", v->ca); break;
+        case CA_REJECTED: snprintf(v->ca_line, sizeof(v->ca_line), "NOT changed (%s). Still using the %s", ca_reason, v->ca); break;
+        default:          snprintf(v->ca_line, sizeof(v->ca_line), "unchanged. Using the %s", v->ca); break;
+    }
+    if (ca_result == CA_REJECTED) ESP_LOGW("PROVISION", "Edge CA certificate rejected: %s", ca_reason);
+    else if (ca_result != CA_UNCHANGED) ESP_LOGI("PROVISION", "Edge CA certificate: %s", v->ca);
 
     bool cellular = (saved_mode == 1);
     const char *ntp_shown = v->ntp[0] ? v->ntp
@@ -448,9 +635,10 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
     html_escape(v->e_apn,    sizeof(v->e_apn),    v->apn);
     html_escape(v->e_uri,    sizeof(v->e_uri),    v->uri[0] ? v->uri : "(not set)");
     html_escape(v->e_ntp,    sizeof(v->e_ntp),    ntp_shown);
+    html_escape(v->e_ca,     sizeof(v->e_ca),     v->ca_line);
 
-    // Allocate buffer for success page injection (page ~1.6 KB + escaped values)
-    const size_t resp_size = 4096;
+    // Allocate buffer for success page injection (page ~1.7 KB + escaped values)
+    const size_t resp_size = 6144;
     char *resp_str = malloc(resp_size);
     if (!resp_str) { free(v); httpd_resp_send_500(req); return ESP_FAIL; }
 
@@ -462,6 +650,8 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
              cellular ? v->e_apn : v->e_ssid,
              pass_changed ? "changed (not shown)" : "unchanged (not shown)",
              v->e_uri,
+             ca_bad ? "#c53030" : "#22543d",
+             v->e_ca,
              v->e_ntp,
              (unsigned long)(saved_tlm_ms / 1000));
     free(v);
@@ -476,6 +666,9 @@ static esp_err_t post_save_handler(httpd_req_t *req) {
 void start_captive_web_server(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 8;
+    // Parsing a pasted certificate (mbedTLS) needs more than the 4 KB default.
+    // Setup mode runs nothing else, so the RAM is free.
+    config.stack_size = 8192;
     if (httpd_start(&portal_server, &config) == ESP_OK) {
         httpd_uri_t root_uri = { .uri = "/", .method = HTTP_GET, .handler = get_root_handler };
         httpd_register_uri_handler(portal_server, &root_uri);
