@@ -444,6 +444,18 @@ static esp_err_t captive_redirect_handler(httpd_req_t *req) {
     return httpd_resp_send(req, NULL, 0);
 }
 
+// Any other address a device asks for (a Windows, Firefox or Samsung connectivity
+// check, or a page the phone tries to reload) is sent to the setup page instead
+// of a "404 Not Found". Because every DNS name already resolves to 192.168.4.1,
+// this makes the setup page open for whatever check a device uses.
+static esp_err_t not_found_redirect_handler(httpd_req_t *req, httpd_err_code_t err) {
+    (void)err;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;   // keep the connection open
+}
+
 static esp_err_t post_save_handler(httpd_req_t *req) {
     size_t total = req->content_len;
     if (total == 0 || total > PORTAL_MAX_BODY) {
@@ -670,6 +682,9 @@ void start_captive_web_server(void) {
     // Parsing a pasted certificate (mbedTLS) needs more than the 4 KB default.
     // Setup mode runs nothing else, so the RAM is free.
     config.stack_size = 8192;
+    // Windows (and some phones) open several connections at once to check for a
+    // portal; when all sockets are busy, close the oldest instead of refusing new ones.
+    config.lru_purge_enable = true;
     if (httpd_start(&portal_server, &config) == ESP_OK) {
         httpd_uri_t root_uri = { .uri = "/", .method = HTTP_GET, .handler = get_root_handler };
         httpd_register_uri_handler(portal_server, &root_uri);
@@ -679,6 +694,18 @@ void start_captive_web_server(void) {
         httpd_register_uri_handler(portal_server, &apple_uri);
         httpd_uri_t android_uri = { .uri = "/generate_204", .method = HTTP_GET, .handler = captive_redirect_handler };
         httpd_register_uri_handler(portal_server, &android_uri);
+        // Windows connectivity check (NCSI): Windows fetches connecttest.txt (newer)
+        // or ncsi.txt (older). Getting a redirect instead of the expected text makes
+        // Windows show "Action needed" and open the browser on /redirect, which is
+        // sent on to the setup page.
+        httpd_uri_t win_uri = { .uri = "/connecttest.txt", .method = HTTP_GET, .handler = captive_redirect_handler };
+        httpd_register_uri_handler(portal_server, &win_uri);
+        httpd_uri_t win_old_uri = { .uri = "/ncsi.txt", .method = HTTP_GET, .handler = captive_redirect_handler };
+        httpd_register_uri_handler(portal_server, &win_old_uri);
+        httpd_uri_t win_redirect_uri = { .uri = "/redirect", .method = HTTP_GET, .handler = captive_redirect_handler };
+        httpd_register_uri_handler(portal_server, &win_redirect_uri);
+        // Everything else: redirect to the setup page (see not_found_redirect_handler).
+        httpd_register_err_handler(portal_server, HTTPD_404_NOT_FOUND, not_found_redirect_handler);
     }
 }
 
